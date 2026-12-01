@@ -263,7 +263,12 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    """Atomic chmod-600 write, then a best-effort vault sync."""
+    """Atomic chmod-600 write of the local working copy only.
+
+    The vault is written by `milibris auth-sync` alone, since each vault write
+    on the Mac asks for Touch ID. The `.pending` marker stays while a vault
+    exists that lacks this copy.
+    """
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     PENDING_PATH.touch(mode=0o600)
     fd, tmp = tempfile.mkstemp(prefix=".config-", dir=CONFIG_PATH.parent)
@@ -278,12 +283,8 @@ def save_config(cfg: dict) -> None:
         Path(tmp).unlink(missing_ok=True)
     if not Path(broker_helper()).exists():
         PENDING_PATH.unlink(missing_ok=True)  # no vault on this machine: the local file is the source
-        return
-    meta = auth_broker("save", cfg)
-    if meta.get("source") == "vault" and not meta.get("pending"):
-        PENDING_PATH.unlink(missing_ok=True)
     else:
-        log.warning("kiosk session saved locally; vault synchronization is pending (`milibris auth-sync`)")
+        log.info("kiosk session saved locally; run `milibris auth-sync` to save it to the vault")
 
 
 def saved_session(host: str, cfg: dict | None = None) -> dict | None:

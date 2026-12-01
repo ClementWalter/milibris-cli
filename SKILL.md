@@ -8,8 +8,9 @@ description:
   render one article as Markdown, build a readable PDF of a whole issue, archive
   an issue (page JPEGs + PDFs + per-article Markdown), or full-text search the
   archive. Authenticates by
-  reading the kiosk session out of the user's browser — no login to run. Every
-  read supports --json."
+  reading the kiosk session out of the user's browser, or, on a machine with no
+  browser, the session the Mac saved to the vault — no login to run. Every read
+  supports --json."
 allowed-tools:
   - Bash
   - Read
@@ -29,11 +30,27 @@ resolve on first run.
 
 ## Authentication
 
-Nothing to paste. The CLI decrypts the local Chromium cookie store (Chrome,
-Arc, Brave, Edge) with the browser's macOS keychain key and reuses the kiosk
-session cookie. **Start with `milibris kiosks`** — it lists exactly which hosts
-the user is logged into. If it comes back empty, tell them to open the kiosk in
-their browser and sign in; there is no login flow to automate here.
+Nothing to paste. On the Mac the CLI decrypts the local Chromium cookie store
+(Chrome, Arc, Brave, Edge) with the browser's macOS keychain key and reuses the
+kiosk session cookie. Once a kiosk page confirms that session is signed in, it
+is saved to `~/.config/milibris-cli/config.json` (chmod 600) and to the user's
+vault through `claudine-secret auth save milibris`, so a machine with no
+browser (a Linux box) loads it with `claudine-secret auth load milibris`, then
+falls back to the local file.
+
+**Start with `milibris kiosks`**: it lists the hosts the browsers are logged
+into, plus saved sessions (`saved`). If it comes back empty, tell the user to
+open the kiosk in Chrome on the Mac and sign in; there is no login flow to
+automate here.
+
+- `milibris whoami` says whether the session works and where it came from
+  (`browser` or `saved`); an expired one exits 1 and names the fix.
+- `milibris auth-status [--json]`: source, pending sync, saved hosts; never a
+  secret.
+- `milibris auth-sync`: push the local session to the vault (asks the user for
+  1Password approval on the Mac); exits 3 while still pending.
+- **Saved session expired on the box:** the user signs in again at the kiosk in
+  Chrome on the Mac, runs `milibris whoami` there, then `milibris auth-sync`.
 
 ## Output conventions
 
@@ -47,8 +64,10 @@ their browser and sign in; there is no login flow to automate here.
 ## Commands
 
 ```bash
-milibris kiosks                              # hosts the browsers are logged into
+milibris kiosks                              # hosts the browsers (or the saved config) hold a session for
 milibris whoami                              # is this kiosk's session still valid
+milibris auth-status --json                  # where the saved session lives (no secrets)
+milibris auth-sync                           # push the local session to the vault
 milibris titles                              # titles carried by the kiosk
 milibris issues -n 20                        # issues, newest first
 milibris issues <title> --json               # {path, slug, mid, date, number, available}
@@ -143,7 +162,8 @@ module (`Kiosk`, `Issue`), which is how `franc-tireur-cli` reuses it.
 ## Picking the kiosk
 
 Every command resolves the host in this order: `--host`, `$MILIBRIS_HOST`,
-`~/.config/milibris-cli/config.json`, then the only kiosk found in the browser.
+the saved config's `host`, the only kiosk found in the browser, then the only
+saved session.
 With several kiosks logged in, an unqualified command errors rather than
 guessing — pass `--host` or run `milibris set-host <host>` once.
 

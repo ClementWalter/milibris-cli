@@ -47,11 +47,11 @@ milibris kiosks     # → digital.franc-tireur.fr  chrome  franctireurWebKioskSe
 ```
 
 Once a kiosk page confirms the browser session is signed in, the CLI saves it
-to `~/.config/milibris-cli/config.json` (chmod 600, written atomically) and,
-when the optional `claudine-secret` vault broker is
-installed, to the vault (`claudine-secret auth save milibris`, the
-session on stdin). A machine without a browser (a Linux box) reads the session
-from the vault, then from the local file:
+to `~/.config/milibris-cli/config.json` (chmod 600, written atomically). Only
+`milibris auth-sync` writes it to the vault, through the optional
+`claudine-secret` broker (`claudine-secret auth save milibris`, the session on
+stdin; one Touch ID approval on the Mac). A machine without a browser (a Linux
+box) reads the session from the vault, then from the local file:
 
 ```bash
 milibris whoami          # digital.franc-tireur.fr: authenticated (saved)
@@ -59,8 +59,9 @@ milibris auth-status     # vault; pending=False; local=True; hosts=digital.franc
 milibris auth-sync       # push the local session to the vault; exits 3 while pending
 ```
 
-A `.pending` file next to the config marks a save that has not reached the
-vault yet; `auth-sync` retries it. When the saved session expires, sign in at
+A `.pending` file next to the config marks a local save that has not reached
+the vault yet (it is dropped on a machine without `claudine-secret`, where the
+file is the source); `auth-sync` pushes it. When the saved session expires, sign in at
 the kiosk in Chrome on the Mac, run `milibris whoami` there, then
 `milibris auth-sync`.
 

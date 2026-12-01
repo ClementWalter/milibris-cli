@@ -33,10 +33,11 @@ resolve on first run.
 Nothing to paste. On the Mac the CLI decrypts the local Chromium cookie store
 (Chrome, Arc, Brave, Edge) with the browser's macOS keychain key and reuses the
 kiosk session cookie. Once a kiosk page confirms that session is signed in, it
-is saved to `~/.config/milibris-cli/config.json` (chmod 600) and to the user's
-vault through `claudine-secret auth save milibris`, so a machine with no
-browser (a Linux box) loads it with `claudine-secret auth load milibris`, then
-falls back to the local file.
+is saved to `~/.config/milibris-cli/config.json` (chmod 600) only. Only
+`milibris auth-sync` writes it to the user's vault (`claudine-secret auth save
+milibris`, one Touch ID approval on the Mac); a machine with no browser (a
+Linux box) then loads it with `claudine-secret auth load milibris`, falling
+back to the local file.
 
 **Start with `milibris kiosks`**: it lists the hosts the browsers are logged
 into, plus saved sessions (`saved`). If it comes back empty, tell the user to
@@ -48,7 +49,8 @@ automate here.
 - `milibris auth-status [--json]`: source, pending sync, saved hosts; never a
   secret.
 - `milibris auth-sync`: push the local session to the vault (asks the user for
-  1Password approval on the Mac); exits 3 while still pending.
+  1Password approval on the Mac); exits 3 while still pending. No other command
+  writes to the vault; `auth-status` shows `pending` until this runs.
 - **Saved session expired on the box:** the user signs in again at the kiosk in
   Chrome on the Mac, runs `milibris whoami` there, then `milibris auth-sync`.
 

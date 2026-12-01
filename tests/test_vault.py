@@ -104,24 +104,25 @@ def test_save_without_a_broker_leaves_no_pending_marker(isolated_config):
     assert not milibris_cli.PENDING_PATH.exists()
 
 
-def test_save_keeps_the_pending_marker_when_the_vault_sync_is_pending(isolated_config, stub_broker, monkeypatch):
-    monkeypatch.setattr(milibris_cli, "auth_broker", lambda *a: {"source": "pending", "pending": True})
+def test_save_never_calls_the_broker(isolated_config, stub_broker):
+    milibris_cli.save_config(SAVED)
+    assert not stub_broker.exists()
+
+
+def test_save_leaves_the_pending_marker_when_a_vault_exists(isolated_config, stub_broker):
     milibris_cli.save_config(SAVED)
     assert milibris_cli.PENDING_PATH.exists()
 
 
-def test_save_clears_the_pending_marker_once_the_vault_has_it(isolated_config, stub_broker):
-    milibris_cli.save_config(SAVED)
-    assert not milibris_cli.PENDING_PATH.exists()
-
-
-def test_broker_receives_the_session_on_stdin(isolated_config, stub_broker):
-    milibris_cli.save_config(SAVED)
+def test_auth_sync_sends_the_session_on_stdin(isolated_config, stub_broker):
+    write_local(isolated_config, SAVED)
+    CliRunner().invoke(milibris_cli.cli, ["auth-sync"])
     assert json.loads(json.loads(stub_broker.read_text())["stdin"]) == SAVED
 
 
-def test_broker_argv_carries_no_session(isolated_config, stub_broker):
-    milibris_cli.save_config(SAVED)
+def test_auth_sync_argv_carries_no_session(isolated_config, stub_broker):
+    write_local(isolated_config, SAVED)
+    CliRunner().invoke(milibris_cli.cli, ["auth-sync"])
     assert json.loads(stub_broker.read_text())["argv"] == ["auth", "save", "milibris"]
 
 
@@ -152,6 +153,22 @@ def test_signed_in_browser_session_is_saved(isolated_config, browser, monkeypatc
                         lambda *a, **k: StubResponse("authenticated: true"))
     milibris_cli.Kiosk(HOST).request("GET", "/")
     assert json.loads(isolated_config.read_text())["sessions"][HOST]["value"] == "browser-key"
+
+
+def test_signed_in_browser_session_is_not_pushed_to_the_vault(isolated_config, browser, stub_broker, monkeypatch):
+    monkeypatch.setattr(milibris_cli, "load_config", milibris_cli._local_config)
+    monkeypatch.setattr(milibris_cli.requests, "request",
+                        lambda *a, **k: StubResponse("authenticated: true"))
+    milibris_cli.Kiosk(HOST).request("GET", "/")
+    assert not stub_broker.exists()
+
+
+def test_signed_in_browser_session_is_marked_pending_when_a_vault_exists(isolated_config, browser, stub_broker, monkeypatch):
+    monkeypatch.setattr(milibris_cli, "load_config", milibris_cli._local_config)
+    monkeypatch.setattr(milibris_cli.requests, "request",
+                        lambda *a, **k: StubResponse("authenticated: true"))
+    milibris_cli.Kiosk(HOST).request("GET", "/")
+    assert milibris_cli.PENDING_PATH.exists()
 
 
 def test_signed_out_browser_session_is_not_saved(isolated_config, browser, monkeypatch):

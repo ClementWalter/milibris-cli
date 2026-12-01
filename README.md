@@ -29,24 +29,44 @@ git clone https://github.com/ClementWalter/milibris-cli.git
 ln -sfn "$PWD/milibris-cli/bin/milibris" ~/.local/bin/milibris
 ```
 
-Requires [uv](https://docs.astral.sh/uv/) and macOS (the cookie decryption uses
-the system keychain).
+Requires [uv](https://docs.astral.sh/uv/). Reading the browser session needs
+macOS (the cookie decryption uses the system keychain); on Linux the CLI uses a
+saved session (see Authentication).
 
 The symlink points at this checkout, so a `git pull` or an uncommitted edit
 takes effect immediately.
 
 ## Authentication
 
-Nothing to paste. The CLI decrypts the local Chromium cookie store (Chrome,
-Arc, Brave, Edge) with the browser's macOS keychain key and reuses the kiosk
-session cookie. Sign into the kiosk in the browser once:
+Nothing to paste. On the Mac the CLI decrypts the local Chromium cookie store
+(Chrome, Arc, Brave, Edge) with the browser's macOS keychain key and reuses the
+kiosk session cookie. Sign into the kiosk in the browser once:
 
 ```bash
 milibris kiosks     # → digital.franc-tireur.fr  chrome  franctireurWebKioskSessionKey
 ```
 
-The kiosk is picked from `--host`, then `$MILIBRIS_HOST`, then
-`~/.config/milibris-cli/config.json`, then the only kiosk you are logged into.
+Once a kiosk page confirms the browser session is signed in, the CLI saves it
+to `~/.config/milibris-cli/config.json` (chmod 600, written atomically) and,
+when the optional `claudine-secret` vault broker is
+installed, to the vault (`claudine-secret auth save milibris`, the
+session on stdin). A machine without a browser (a Linux box) reads the session
+from the vault, then from the local file:
+
+```bash
+milibris whoami          # digital.franc-tireur.fr: authenticated (saved)
+milibris auth-status     # vault; pending=False; local=True; hosts=digital.franc-tireur.fr
+milibris auth-sync       # push the local session to the vault; exits 3 while pending
+```
+
+A `.pending` file next to the config marks a save that has not reached the
+vault yet; `auth-sync` retries it. When the saved session expires, sign in at
+the kiosk in Chrome on the Mac, run `milibris whoami` there, then
+`milibris auth-sync`.
+
+The kiosk is picked from `--host`, then `$MILIBRIS_HOST`, then the saved
+config's `host`, then the only kiosk you are logged into, then the only saved
+session.
 
 ## Usage
 
@@ -129,10 +149,14 @@ issue.page_image(issue.material["pages"][0], hd=True)
 
 ```bash
 uv run --script tests/test_milibris.py
+uv run --script tests/test_extension.py
+uv run --script tests/test_vault.py
 ```
 
-55 tests over the pure layers — ref parsing, the manifest key derivation,
-catalogue scraping and Markdown rendering. No network.
+Tests over the pure layers (ref parsing, the manifest key derivation, catalogue
+scraping, Markdown rendering), the terminal-free extension path, and the vault
+contract against a stub broker. No network; `tests/conftest.py` keeps every
+test off the real config file and vault.
 
 ## Privacy Policy
 

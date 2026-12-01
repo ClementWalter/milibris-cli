@@ -96,6 +96,12 @@ LOGIN_HINT = (
     "to let `security` use the \"Chrome Safe Storage\" keychain item, click "
     "Always Allow."
 )
+# Appended where only a saved session can help: a machine with no browser
+# reads the session the Mac saved to the vault.
+VAULT_HINT = (
+    "On a machine without a browser, sign in to the kiosk in Chrome on the Mac, "
+    "run `milibris whoami` there, then `milibris auth-sync`."
+)
 
 # Chromium cookie stores this CLI knows how to open, in preference order:
 # (label, cookie sqlite path, keychain service holding the AES key)
@@ -202,41 +208,123 @@ def discover_kiosks() -> list[dict]:
 
 
 # --------------------------------------------------------------------------- #
-# Config
+# Config and the credential vault contract
 # --------------------------------------------------------------------------- #
+# config.json holds `host` (the default kiosk) and `sessions`, one
+# `{"cookie": <name>, "value": <session key>}` per kiosk host. The vault keeps
+# the same document, so a machine without a browser reads the Mac's session.
+PENDING_PATH = CONFIG_PATH.with_suffix(".pending")
+BROKER_CONNECTOR = "milibris"
+
+
+def broker_helper() -> str:
+    """Path of the optional `claudine-secret` vault broker."""
+    return shutil.which("claudine-secret") or str(Path.home() / ".local/bin/claudine-secret")
+
+
+def auth_broker(operation: str, config: dict | None = None) -> dict:
+    """Talk to the vault broker; credentials travel on stdin, never argv."""
+    args = [broker_helper(), "auth", operation, BROKER_CONNECTOR]
+    if operation == "status":
+        args.append("--json")
+    try:
+        result = subprocess.run(
+            args, input=jsonlib.dumps(config) if config is not None else None,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    # `save` exits 3 while the sync is pending but still reports its metadata.
+    if result.returncode not in (0, 3) or not result.stdout.strip():
+        return {}
+    if operation == "load" and result.returncode != 0:
+        return {}
+    try:
+        payload = jsonlib.loads(result.stdout)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _local_config() -> dict:
+    try:
+        cfg = jsonlib.loads(CONFIG_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def load_config() -> dict:
-    if CONFIG_PATH.exists():
-        try:
-            return jsonlib.loads(CONFIG_PATH.read_text())
-        except (OSError, ValueError):
-            return {}
-    return {}
+    """Pending local save first, then the vault, then the local copy."""
+    # A save that has not reached the vault yet is newer than the vault copy.
+    if PENDING_PATH.exists() and CONFIG_PATH.exists():
+        return _local_config()
+    return auth_broker("load") or _local_config()
 
 
 def save_config(cfg: dict) -> None:
+    """Atomic chmod-600 write, then a best-effort vault sync."""
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(jsonlib.dumps(cfg, indent=2))
-    CONFIG_PATH.chmod(stat.S_IRUSR | stat.S_IWUSR)  # holds a session cookie
+    PENDING_PATH.touch(mode=0o600)
+    fd, tmp = tempfile.mkstemp(prefix=".config-", dir=CONFIG_PATH.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(jsonlib.dumps(cfg, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # holds session cookies
+        os.replace(tmp, CONFIG_PATH)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    if not Path(broker_helper()).exists():
+        PENDING_PATH.unlink(missing_ok=True)  # no vault on this machine: the local file is the source
+        return
+    meta = auth_broker("save", cfg)
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        PENDING_PATH.unlink(missing_ok=True)
+    else:
+        log.warning("kiosk session saved locally; vault synchronization is pending (`milibris auth-sync`)")
+
+
+def saved_session(host: str, cfg: dict | None = None) -> dict | None:
+    """The `{"cookie", "value"}` saved for a kiosk host, if any."""
+    entry = ((cfg if cfg is not None else load_config()).get("sessions") or {}).get(host)
+    return entry if isinstance(entry, dict) and entry.get("cookie") and entry.get("value") else None
+
+
+def remember_session(host: str, cookie: str, value: str) -> None:
+    """Save a kiosk session unless the saved config already holds it."""
+    cfg = load_config()
+    if saved_session(host, cfg) == {"cookie": cookie, "value": value}:
+        return
+    cfg.setdefault("sessions", {})[host] = {"cookie": cookie, "value": value}
+    save_config(cfg)
 
 
 def resolve_host(host: str | None) -> str:
     """Pick the kiosk host: explicit flag, then $MILIBRIS_HOST, then config,
-    then the only kiosk the browsers know about."""
+    then the only kiosk the browsers know about, then the only saved session."""
     if host:
         return urlparse(host).netloc or host
-    env = os.environ.get("MILIBRIS_HOST")
-    if env:
+    env = (os.environ.get("MILIBRIS_HOST") or "").strip()
+    # Claude Desktop passes an unfilled optional setting as `${user_config.…}`.
+    if env and not env.startswith("${"):
         return urlparse(env).netloc or env
     cfg = load_config()
     if cfg.get("host"):
         return cfg["host"]
     kiosks = discover_kiosks()
+    if not kiosks:
+        saved = sorted(cfg.get("sessions") or {})
+        if len(saved) == 1:
+            return saved[0]
+        kiosks = [{"host": h} for h in saved]
     if len(kiosks) == 1:
         return kiosks[0]["host"]
     if not kiosks:
         raise click.ClickException(
             "No miLibris kiosk session found in Chrome/Arc/Brave/Edge. Open your "
-            "kiosk (e.g. https://digital.franc-tireur.fr). " + LOGIN_HINT
+            "kiosk (e.g. https://digital.franc-tireur.fr). " + LOGIN_HINT + " " + VAULT_HINT
         )
     names = ", ".join(k["host"] for k in kiosks)
     raise click.ClickException(f"Several kiosks available ({names}) — pass --host, "
@@ -670,24 +758,40 @@ def issue_to_html(meta: dict, rows: list[dict], articles: dict, asset_url=None) 
 # Kiosk + issue clients
 # --------------------------------------------------------------------------- #
 class Kiosk:
-    """One miLibris kiosk host, authenticated with the browser session cookie."""
+    """One miLibris kiosk host, authenticated with the browser or saved session cookie."""
 
     def __init__(self, host: str, session_key: str | None = None):
         self.host = host
         self.base = f"https://{host}"
-        self.cookie_name, self.session_key = self._session(host, session_key)
+        self.cookie_name, self.session_key, self.source = self._session(host, session_key)
+        # A browser session the saved config lacks is saved once a kiosk page
+        # proves it signed in, so a signed-out browser never overwrites it.
+        self.unsaved = self.source == "browser" and saved_session(host) != {
+            "cookie": self.cookie_name, "value": self.session_key}
 
     @staticmethod
-    def _session(host: str, override: str | None) -> tuple[str, str]:
+    def _session(host: str, override: str | None) -> tuple[str, str, str]:
+        """(cookie name, session key, source): override, browser, then saved config."""
         name = re.sub(r"[^a-z0-9]", "", host.split(".")[0]) + KIOSK_COOKIE_SUFFIX
         if override:
-            return name, override
+            return name, override, "override"
         rows = browser_cookies(f"%{KIOSK_COOKIE_SUFFIX}", f"%{host}")
-        if not rows:
-            raise click.ClickException(
-                f"No kiosk session cookie for {host}. Open https://{host}. " + LOGIN_HINT
-            )
-        return rows[0]["name"], unquote(rows[0]["value"])
+        if rows:
+            return rows[0]["name"], unquote(rows[0]["value"]), "browser"
+        saved = saved_session(host)
+        if saved:
+            return saved["cookie"], saved["value"], "saved"
+        raise click.ClickException(
+            f"No kiosk session cookie for {host}. Open https://{host}. " + LOGIN_HINT + " " + VAULT_HINT
+        )
+
+    def expired_hint(self) -> str:
+        """What to do when the kiosk no longer recognises the session."""
+        if self.source == "saved":
+            return (f"The saved session for {self.host} has expired. Sign in at "
+                    f"https://{self.host} in Chrome on the Mac, run `milibris whoami` "
+                    "there, then `milibris auth-sync`.")
+        return f"Signed out of {self.host}. Open https://{self.host}. " + LOGIN_HINT
 
     def request(self, method: str, path: str, **kw) -> requests.Response:
         url = path if "://" in path else f"{self.base}/{path.lstrip('/')}"
@@ -697,8 +801,13 @@ class Kiosk:
             headers={"User-Agent": UA, "Accept": "text/html,application/json,*/*"},
             impersonate=TLS_IMPERSONATE, timeout=60, **kw,
         )
+        if resp.status_code in (401, 403) and url.startswith(self.base):
+            raise click.ClickException(f"{method} {url} → HTTP {resp.status_code}. " + self.expired_hint())
         if resp.status_code >= 400:
             raise click.ClickException(f"{method} {url} → HTTP {resp.status_code}")
+        if self.unsaved and url.startswith(self.base) and "authenticated: true" in resp.text:
+            self.unsaved = False
+            remember_session(self.host, self.cookie_name, self.session_key)
         return resp
 
     def soup(self, path: str, **kw) -> BeautifulSoup:
@@ -982,14 +1091,18 @@ def cli() -> None:
 @cli.command(epilog="\b\nExamples:\n  milibris kiosks\n  milibris kiosks --json")
 @json_option
 def kiosks(as_json: bool) -> None:
-    """List the miLibris kiosks your local browsers hold a session for."""
-    rows = discover_kiosks()
+    """List the miLibris kiosks your local browsers or the saved config hold a session for."""
+    rows = [{k: v for k, v in r.items() if k != "value"} for r in discover_kiosks()]
+    known = {r["host"] for r in rows}
+    for host, entry in sorted((load_config().get("sessions") or {}).items()):
+        if host not in known and isinstance(entry, dict):
+            rows.append({"browser": "saved", "host": host, "name": entry.get("cookie")})
     if not rows:
         raise click.ClickException(
             "No kiosk session found. Open your miLibris kiosk (e.g. "
-            "https://digital.franc-tireur.fr). " + LOGIN_HINT
+            "https://digital.franc-tireur.fr). " + LOGIN_HINT + " " + VAULT_HINT
         )
-    emit([{k: v for k, v in r.items() if k != "value"} for r in rows], as_json,
+    emit(rows, as_json,
          lambda data: [click.echo(f"{r['host']}\t{r['browser']}\t{r['name']}")
                        for r in data])
 
@@ -998,14 +1111,49 @@ def kiosks(as_json: bool) -> None:
 @host_option
 @json_option
 def whoami(host: str, as_json: bool) -> None:
-    """Check that the stored kiosk session is still valid."""
+    """Check that the kiosk session (browser or saved) is still valid."""
     kiosk = Kiosk(resolve_host(host))
-    status = {"host": kiosk.host, "cookie": kiosk.cookie_name,
+    status = {"host": kiosk.host, "cookie": kiosk.cookie_name, "source": kiosk.source,
               "authenticated": kiosk.authenticated()}
-    emit(status, as_json, lambda d: click.echo(
-        f"{d['host']}: {'authenticated' if d['authenticated'] else 'logged out'}"))
     if not status["authenticated"]:
-        raise SystemExit(1)
+        status["next_step"] = kiosk.expired_hint()
+    emit(status, as_json, lambda d: click.echo(
+        f"{d['host']}: {'authenticated' if d['authenticated'] else 'logged out'} ({d['source']})"))
+    if not status["authenticated"]:
+        raise click.ClickException(status["next_step"])
+
+
+@cli.command("auth-status", epilog="\b\nExamples:\n  milibris auth-status\n  milibris auth-status --json")
+@json_option
+def auth_status(as_json: bool) -> None:
+    """Where the saved kiosk sessions live (no secrets)."""
+    meta = auth_broker("status") or {"connector": BROKER_CONNECTOR,
+                                     "source": "local" if CONFIG_PATH.exists() else "none",
+                                     "pending": False, "last_sync": None}
+    meta["local"] = CONFIG_PATH.exists()
+    if PENDING_PATH.exists():
+        meta.update(source="pending", pending=True)
+    meta["hosts"] = sorted(load_config().get("sessions") or {})
+    emit(meta, as_json, lambda d: click.echo(
+        f"{d['source']}; pending={d['pending']}; local={d['local']}; "
+        f"hosts={','.join(d['hosts']) or '-'}"))
+
+
+@cli.command("auth-sync", epilog="\b\nExamples:\n  milibris auth-sync")
+def auth_sync() -> None:
+    """Push the locally saved kiosk sessions to the vault; exits 3 while still pending."""
+    if not CONFIG_PATH.exists():
+        raise click.ClickException(
+            "No local session to synchronize. Sign in to the kiosk in Chrome on the "
+            "Mac and run `milibris whoami` first.")
+    meta = auth_broker("save", _local_config())
+    if not meta:
+        raise click.ClickException("Vault broker `claudine-secret` unavailable; the local session is kept.")
+    if meta.get("source") == "vault" and not meta.get("pending"):
+        PENDING_PATH.unlink(missing_ok=True)
+    click.echo(jsonlib.dumps(meta))
+    if meta.get("pending"):
+        raise click.exceptions.Exit(3)
 
 
 @cli.command(epilog="\b\nExamples:\n  milibris titles\n  milibris titles --json")
